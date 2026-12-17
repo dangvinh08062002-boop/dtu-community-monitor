@@ -62,7 +62,33 @@ def clean_cell(cell):
 
 
 def extract_query_value(href, key):
-    return parse_qs(urlparse(href).query).get(key, [""])[0]
+    """Read query parameters while repairing the HTML5 legacy &times entity.
+
+    BeautifulSoup decodes an unescaped ``&timespan`` in an href as the
+    multiplication sign, producing ``courseid=1818×pan=96``.  Recover the
+    original course id (and timespan, if requested) before returning values.
+    """
+    params = parse_qs(urlparse(str(href)).query, keep_blank_values=True)
+    values = params.get(key, [""])
+    value = values[0] if values else ""
+
+    malformed = re.fullmatch(r"(\d+)×pan=(\d+)", value)
+    if malformed:
+        if key == "courseid":
+            return malformed.group(1)
+        if key == "timespan":
+            return malformed.group(2)
+
+    # Be defensive if the malformed token appears in the courseid parameter
+    # while callers ask for timespan and no separate timespan was parsed.
+    if key == "timespan" and not value:
+        course_values = params.get("courseid", [""])
+        course_value = course_values[0] if course_values else ""
+        malformed_course = re.fullmatch(r"(\d+)×pan=(\d+)", course_value)
+        if malformed_course:
+            return malformed_course.group(2)
+
+    return value
 
 
 def discover_disciplines():

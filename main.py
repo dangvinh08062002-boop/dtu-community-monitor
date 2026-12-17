@@ -190,3 +190,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as error:
+        print("\nLỖI:", error)
+        sys.exit(1)

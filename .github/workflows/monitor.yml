@@ -1,12 +1,14 @@
+
 name: DTU Community Monitor
 
 on:
   schedule:
     - cron: "*/5 * * * *"
+
   workflow_dispatch:
     inputs:
       baseline:
-        description: "Chỉ bật true khi muốn khởi tạo lại mốc dữ liệu, không gửi thông báo thay đổi trong lượt chạy này"
+        description: "Chỉ bật true khi muốn khởi tạo lại mốc dữ liệu"
         required: false
         type: boolean
         default: false
@@ -21,7 +23,8 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+
     env:
       WORKER_URL: ${{ secrets.WORKER_URL }}
       SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
@@ -29,7 +32,8 @@ jobs:
       ACADEMIC_YEAR: "2026-2027"
       SEMESTER_NAME: "Học kỳ II"
       BASELINE: ${{ inputs.baseline || 'false' }}
-      REQUEST_DELAY: "0.12"
+      REQUEST_DELAY: "0.25"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,5 +47,37 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --upgrade requests beautifulsoup4
 
-      - name: Run DTU monitor
-        run: python main.py
+      - name: Check DTU DNS
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            echo "Kiểm tra DNS lần $attempt..."
+            if getent hosts courses.duytan.edu.vn; then
+              echo "DNS hoạt động."
+              exit 0
+            fi
+            sleep 15
+          done
+
+          echo "Không phân giải được DNS DTU sau 3 lần."
+          exit 1
+
+      - name: Run DTU monitor with retry
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            echo "===== Lần chạy $attempt/3 ====="
+
+            if python main.py; then
+              echo "Đồng bộ hoàn tất."
+              exit 0
+            fi
+
+            if [ "$attempt" -lt 3 ]; then
+              echo "Lượt chạy thất bại. Chờ trước khi thử lại..."
+              sleep $((attempt * 20))
+            fi
+          done
+
+          echo "Đã thử 3 lần nhưng vẫn thất bại."
+          exit 1

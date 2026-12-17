@@ -260,34 +260,36 @@ def get_course_classes(course, semester_id):
     return classes
 
 
-def send_classes(semester, classes):
-    if not classes:
-        print("Không có học phần đang theo dõi hoặc không có lớp; bỏ qua đồng bộ lớp.")
-        return
-    if len(classes) > MAX_CLASSES:
-        raise RuntimeError(f"Có {len(classes)} lớp, vượt giới hạn {MAX_CLASSES} lớp/lượt của Worker.")
-    payload = {
-        "baseline": BASELINE,
-        "semester_id": str(semester["semester_id"]),
-        "academic_year": semester["academic_year"],
-        "semester_name": semester["semester_name"],
-        "classes": classes,
-    }
-    response = requests.post(
-        f"{WORKER_URL}/sync/classes",
-        json=payload,
-        headers=worker_headers(),
-        timeout=180,
-    )
-    print("HTTP status đồng bộ lớp:", response.status_code)
-    try:
-        result = response.json()
-    except ValueError:
-        raise RuntimeError("Worker không trả JSON: " + response.text[:500])
-    print("KẾT QUẢ ĐỒNG BỘ LỚP:", result)
-    response.raise_for_status()
-    if result.get("status") != "success":
-        raise RuntimeError(f"Worker báo lỗi khi đồng bộ lớp: {result}")
+def send_classes(semester, classes, completed_courses):
+    # Worker accepts at most 500 class rows per request. Split large full-course
+    # lookups into safe batches and acknowledge completed courses only in the
+    # final batch so a failed partial upload remains queued for retry.
+    chunks = [classes[i:i + MAX_CLASSES] for i in range(0, len(classes), MAX_CLASSES)] or [[]]
+    for index, chunk in enumerate(chunks, start=1):
+        final_chunk = index == len(chunks)
+        payload = {
+            "baseline": BASELINE,
+            "semester_id": str(semester["semester_id"]),
+            "academic_year": semester["academic_year"],
+            "semester_name": semester["semester_name"],
+            "classes": chunk,
+            "completed_courses": completed_courses if final_chunk else [],
+        }
+        response = requests.post(
+            f"{WORKER_URL}/sync/classes",
+            json=payload,
+            headers=worker_headers(),
+            timeout=180,
+        )
+        print(f"HTTP status đồng bộ lớp (batch {index}/{len(chunks)}):", response.status_code)
+        try:
+            result = response.json()
+        except ValueError:
+            raise RuntimeError("Worker không trả JSON: " + response.text[:500])
+        print("KẾT QUẢ ĐỒNG BỘ LỚP:", result)
+        response.raise_for_status()
+        if result.get("status") != "success":
+            raise RuntimeError(f"Worker báo lỗi khi đồng bộ lớp: {result}")
 
 
 def run_semester(semester):
@@ -306,22 +308,23 @@ def run_semester(semester):
         print("Danh mục học phần còn mới; không cần quét lại toàn bộ danh mục.")
 
     targets = targets_state.get("targets") or []
-    print(f"Số học phần đang có người theo dõi: {len(targets)}")
+    print(f"Số học phần cần quét (theo dõi + yêu cầu tra cứu): {len(targets)}")
     if not targets:
-        print("Danh mục đã sẵn sàng. Chưa có học phần nào cần quét lớp.")
+        print("Danh mục đã sẵn sàng. Hiện không có học phần nào cần quét lớp.")
         return
 
     all_classes = []
+    completed_courses = []
     for index, course in enumerate(targets, start=1):
         print(f"[{index}/{len(targets)}]", end=" ")
         classes = get_course_classes(course, semester_id)
         all_classes.extend(classes)
+        completed_courses.append(course["course_code"])
         time.sleep(REQUEST_DELAY)
 
-    if not all_classes:
-        raise RuntimeError("Các học phần đang theo dõi đều trả về 0 lớp. Dừng đồng bộ để tránh báo dữ liệu sai.")
     print("Tổng số lớp thu thập được:", len(all_classes))
-    send_classes(semester, all_classes)
+    print("Số học phần đã quét thành công:", len(completed_courses))
+    send_classes(semester, all_classes, completed_courses)
 
 
 def main():

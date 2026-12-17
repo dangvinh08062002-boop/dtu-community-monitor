@@ -1,150 +1,187 @@
-
 import os
 import re
 import sys
 import time
-import requests
-
-from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse, parse_qs
 
-
-# ============================================================
-# 1. CAU HINH
-# ============================================================
+import requests
+from bs4 import BeautifulSoup
 
 BASE_URL = "https://courses.duytan.edu.vn/"
-LIST_URL = urljoin(
-    BASE_URL,
-    "Modules/academicprogram/CourseClassResult.aspx"
-)
+DISCIPLINE_URL = urljoin(BASE_URL, "Modules/academicprogram/ajax/LoadCourses.aspx")
+COURSE_SEARCH_URL = urljoin(BASE_URL, "Modules/academicprogram/CourseResultSearch.aspx")
+CLASS_LIST_URL = urljoin(BASE_URL, "Modules/academicprogram/CourseClassResult.aspx")
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 Chrome/120.0 Safari/537.36"
-    )
-}
-
-MONITORED_SEMESTERS = [
-    {
-        "semester_id": "96",
-        "academic_year": "2026-2027",
-        "semester_name": "Học kỳ II",
-        "courses": [
-            {
-                "course_code": "CHI414",
-                "course_name": "CHI414",
-                "course_id": "1794",
-                "timespan": "96",
-                "discipline_code": "CHI",
-            },
-            {
-                "course_code": "CHI267",
-                "course_name": "CHI267",
-                "course_id": "1818",
-                "timespan": "96",
-                "discipline_code": "CHI",
-            },
-        ],
-    },
-]
+SEMESTERS = [{
+    "semester_id": os.environ.get("SEMESTER_ID", "96"),
+    "academic_year": os.environ.get("ACADEMIC_YEAR", "2026-2027"),
+    "semester_name": os.environ.get("SEMESTER_NAME", "Học kỳ II"),
+}]
 
 WORKER_URL = os.environ.get("WORKER_URL", "").rstrip("/")
 SYNC_SECRET = os.environ.get("SYNC_SECRET", "")
 BASELINE = os.environ.get("BASELINE", "false").lower() == "true"
+REQUEST_DELAY = float(os.environ.get("REQUEST_DELAY", "0.12"))
 
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
 session = requests.Session()
 session.headers.update(HEADERS)
 
 
-# ============================================================
-# 2. CAC HAM XU LY DU LIEU
-# ============================================================
+def get_html(url, params=None, timeout=35):
+    response = session.get(url, params=params, timeout=timeout)
+    response.raise_for_status()
+    if not response.text or len(response.text) < 100:
+        raise RuntimeError(f"DTU trả về trang rỗng/không hợp lệ: {response.url}")
+    return response.text
+
+
+def worker_request(method, path, *, params=None, payload=None, timeout=90):
+    if not WORKER_URL or not SYNC_SECRET:
+        raise RuntimeError("Thiếu GitHub Secrets WORKER_URL hoặc SYNC_SECRET.")
+    response = session.request(
+        method,
+        f"{WORKER_URL}{path}",
+        params=params,
+        json=payload,
+        headers={"X-Sync-Secret": SYNC_SECRET, "Content-Type": "application/json"},
+        timeout=timeout,
+    )
+    try:
+        data = response.json()
+    except ValueError:
+        raise RuntimeError(f"Worker không trả JSON (HTTP {response.status_code}): {response.text[:500]}")
+    if not response.ok or data.get("status") == "error":
+        raise RuntimeError(f"Worker lỗi HTTP {response.status_code}: {data}")
+    return data
+
 
 def clean_cell(cell):
     if cell is None:
         return ""
-
     for br in cell.find_all("br"):
         br.replace_with(" ")
-
-    return re.sub(
-        r"\s+",
-        " ",
-        cell.get_text(" ", strip=True)
-    ).strip()
+    return re.sub(r"\s+", " ", cell.get_text(" ", strip=True)).strip()
 
 
-def extract_class_id(row):
-    for link in row.find_all("a", href=True):
-        href = link["href"]
+def query_value(href, key):
+    query = parse_qs(urlparse(href).query)
+    values = query.get(key)
+    return values[0] if values else ""
 
-        query = parse_qs(urlparse(href).query)
 
-        if query.get("classid"):
-            return query["classid"][0]
+def get_disciplines():
+    html = get_html(DISCIPLINE_URL, {"t": str(int(time.time() * 1000))})
+    soup = BeautifulSoup(html, "html.parser")
+    select = soup.select_one("select#cboCourse")
+    if not select:
+        raise RuntimeError("Không tìm thấy select#cboCourse trên LoadCourses.aspx.")
+    values = []
+    for option in select.select("option[value]"):
+        value = option.get("value", "").strip()
+        if value and value != "0":
+            values.append(value)
+    values = sorted(set(values))
+    if not values:
+        raise RuntimeError("DTU không trả về mã discipline nào; dừng để tránh cập nhật danh mục rỗng.")
+    print(f"Số nhóm môn/discipline lấy được: {len(values)}")
+    return values
 
-        match = re.search(
-            r"(?:^|[?&])classid=([^&]+)",
-            href,
-            re.I
-        )
 
-        if match:
-            return match.group(1)
+def scrape_full_catalog(semester_id):
+    catalog = {}
+    disciplines = get_disciplines()
+    failures = []
 
-    return ""
+    for index, discipline in enumerate(disciplines, start=1):
+        print(f"[{index}/{len(disciplines)}] Đang lấy danh mục {discipline}...")
+        html = get_html(COURSE_SEARCH_URL, {
+            "discipline": discipline,
+            "keyword1": "",
+            "hocky": semester_id,
+            "t": str(int(time.time() * 1000)),
+        })
+        soup = BeautifulSoup(html, "html.parser")
+        rows = soup.select("tr.lop")
+        for row in rows:
+            cells = row.find_all("td", recursive=False)
+            if len(cells) < 2:
+                continue
+            code = clean_cell(cells[0]).upper()
+            name = clean_cell(cells[1])
+            link = row.find("a", href=True)
+            if not code or not link:
+                continue
+            course_id = query_value(link["href"], "courseid")
+            timespan = query_value(link["href"], "timespan") or str(semester_id)
+            if not course_id:
+                raise RuntimeError(f"Không tìm thấy courseid cho học phần {code} ({discipline}).")
+            item = {
+                "course_code": code,
+                "course_name": name or code,
+                "course_id": course_id,
+                "timespan": timespan,
+                "discipline_code": discipline,
+            }
+            previous = catalog.get(code)
+            if previous and (previous["course_id"] != course_id or previous["timespan"] != timespan):
+                raise RuntimeError(f"Mã học phần {code} có thông tin course_id không nhất quán giữa các discipline.")
+            catalog[code] = item
+        time.sleep(REQUEST_DELAY)
+
+    if not catalog:
+        raise RuntimeError("Không lấy được học phần nào từ CourseResultSearch.aspx; không gửi danh mục rỗng.")
+    result = list(catalog.values())
+    print(f"Tổng học phần duy nhất: {len(result)}")
+    return result
+
+
+def ensure_catalog(semester):
+    status = worker_request("GET", "/sync/targets", params={"semester_id": semester["semester_id"]})
+    if status.get("catalog_refresh_required"):
+        print("Danh mục đã cũ hoặc chưa có; đang làm mới danh mục DTU...")
+        catalog = scrape_full_catalog(semester["semester_id"])
+        result = worker_request("POST", "/sync/catalog", payload={
+            "semester_id": semester["semester_id"],
+            "catalog": catalog,
+        }, timeout=150)
+        print("Đã đồng bộ danh mục:", result)
+        status = worker_request("GET", "/sync/targets", params={"semester_id": semester["semester_id"]})
+    return status
 
 
 def parse_seats(cell, class_code):
     raw = clean_cell(cell)
-    normalized = raw.casefold()
-
-    full_statuses = (
-        "hết chỗ",
-        "het cho",
-        "đã hết chỗ",
-        "da het cho",
-        "full",
-    )
-
-    if any(status in normalized for status in full_statuses):
+    normalized = raw.lower()
+    if any(word in normalized for word in ("hết chỗ", "het cho", "full", "đã đủ", "da du")):
         return 0
-
     match = re.search(r"\d+", raw)
-
-    if match:
-        return int(match.group(0))
-
-    raise ValueError(
-        f"Không xác định được số chỗ còn lại của "
-        f"{class_code}: {raw!r}"
-    )
+    if not match:
+        raise ValueError(f"Không đọc được số chỗ của lớp {class_code}: {raw!r}")
+    return int(match.group(0))
 
 
-# ============================================================
-# 3. DOC THONG TIN MOT LOP
-# ============================================================
+def extract_class_id(row):
+    for link in row.find_all("a", href=True):
+        value = query_value(link["href"], "classid")
+        if value:
+            return value
+    return ""
+
 
 def parse_class_row(row, course_code):
     cells = row.find_all("td", recursive=False)
-
     if len(cells) < 12:
         return None
-
     class_code = clean_cell(cells[1])
-
     if not class_code:
         return None
-
     class_id = extract_class_id(row)
-
     if not class_id:
-        raise ValueError(
-            f"Không tìm thấy classid của lớp {class_code}"
-        )
-
+        raise RuntimeError(f"Không tìm thấy classid của lớp {class_code}; dừng để tránh đồng bộ thiếu dữ liệu.")
     return {
         "course_code": course_code,
         "class_code": class_code,
@@ -163,269 +200,86 @@ def parse_class_row(row, course_code):
     }
 
 
-# ============================================================
-# 4. LAY DANH SACH LOP CUA MOT HOC PHAN
-# ============================================================
-
-def get_course_classes(course, semester_id):
-    course_code = course["course_code"]
-
-    print(
-        f"\nĐang lấy danh sách lớp {course_code} "
-        f"– học kỳ {semester_id}...",
-        flush=True
-    )
-
+def scrape_course_classes(course, semester_id):
     params = {
-        "courseid": course["course_id"],
-        "semesterid": semester_id,
-        "timespan": course["timespan"],
+        "courseid": str(course["course_id"]),
+        "semesterid": str(semester_id),
+        "timespan": str(course["timespan"]),
         "t": str(int(time.time() * 1000)),
     }
-
-    response = session.get(
-        LIST_URL,
-        params=params,
-        timeout=40
-    )
-
-    response.raise_for_status()
-
-    soup = BeautifulSoup(response.text, "html.parser")
+    html = get_html(CLASS_LIST_URL, params=params)
+    soup = BeautifulSoup(html, "html.parser")
     rows = soup.select("tr.lop")
-
-    print(
-        f"Tìm thấy {len(rows)} dòng lớp trong {course_code}",
-        flush=True
-    )
-
-    classes = []
-    seen = set()
-
+    classes, seen = [], set()
     for row in rows:
-        item = parse_class_row(row, course_code)
-
+        item = parse_class_row(row, course["course_code"])
         if not item:
             continue
-
-        class_code = item["class_code"]
-
-        if class_code in seen:
-            raise ValueError(
-                f"Mã lớp bị trùng trong {course_code}: "
-                f"{class_code}"
-            )
-
-        seen.add(class_code)
+        if item["class_code"] in seen:
+            raise RuntimeError(f"Mã lớp bị trùng trong {course['course_code']}: {item['class_code']}")
+        seen.add(item["class_code"])
         classes.append(item)
-
-        print(
-            f"{class_code} | "
-            f"{item['teacher_name']} | "
-            f"Còn {item['available_seats']} chỗ",
-            flush=True
-        )
-
+    print(f"{course['course_code']}: lấy được {len(classes)} lớp")
     return classes
 
 
-# ============================================================
-# 5. THU THAP DU LIEU CUA MOT HOC KY
-# ============================================================
-
-def scrape_semester(semester):
-    catalog = []
-    all_classes = []
-
-    for course in semester["courses"]:
-        catalog.append({
-            "course_code": course["course_code"],
-            "course_name": (
-                course.get("course_name")
-                or course["course_code"]
-            ),
-            "course_id": str(course["course_id"]),
-            "timespan": str(course["timespan"]),
-            "discipline_code": course.get(
-                "discipline_code",
-                ""
-            ),
+def sync_class_batches(semester, classes):
+    if not classes:
+        result = worker_request("POST", "/sync/classes", payload={
+            "semester_id": semester["semester_id"],
+            "academic_year": semester["academic_year"],
+            "semester_name": semester["semester_name"],
+            "baseline": BASELINE,
+            "classes": [],
         })
+        print("Không có lớp thuộc các môn đang theo dõi:", result)
+        return
 
-        course_classes = get_course_classes(
-            course,
-            str(semester["semester_id"])
-        )
-
-        all_classes.extend(course_classes)
-
-        time.sleep(0.25)
-
-    if not catalog:
-        raise RuntimeError(
-            f"Chưa cấu hình học phần cho học kỳ "
-            f"{semester['semester_id']}."
-        )
-
-    if not all_classes:
-        raise RuntimeError(
-            f"Không có lớp nào trong học kỳ "
-            f"{semester['semester_id']}. "
-            "Không gửi dữ liệu rỗng lên Worker."
-        )
-
-    if len(all_classes) > 500:
-        raise RuntimeError(
-            f"Có {len(all_classes)} lớp, vượt giới hạn "
-            "500 lớp mỗi lượt của Worker."
-        )
-
-    return catalog, all_classes
+    total_sent = 0
+    for start in range(0, len(classes), 500):
+        batch = classes[start:start + 500]
+        result = worker_request("POST", "/sync/classes", payload={
+            "semester_id": semester["semester_id"],
+            "academic_year": semester["academic_year"],
+            "semester_name": semester["semester_name"],
+            "baseline": BASELINE,
+            "classes": batch,
+        }, timeout=150)
+        total_sent += len(batch)
+        print(f"Đã đồng bộ {total_sent}/{len(classes)} lớp:", result)
 
 
-# ============================================================
-# 6. GUI DU LIEU LEN CLOUDFLARE WORKER
-# ============================================================
+def run_semester(semester):
+    print(f"\n===== {semester['academic_year']} – {semester['semester_name']} ({semester['semester_id']}) =====")
+    target_data = ensure_catalog(semester)
+    targets = target_data.get("targets", [])
+    print(f"Số học phần có người theo dõi: {len(targets)}")
+    if not targets:
+        print("Chưa có học phần nào được theo dõi; bỏ qua việc quét lớp.")
+        return
 
-def send_to_worker(semester, catalog, classes):
-    if not WORKER_URL:
-        raise RuntimeError(
-            "Thiếu GitHub Secret WORKER_URL."
-        )
+    classes = []
+    for index, course in enumerate(targets, start=1):
+        if not course.get("course_id") or not course.get("timespan"):
+            raise RuntimeError(f"Thiếu course_id/timespan của {course.get('course_code')}; cần làm mới danh mục.")
+        print(f"[{index}/{len(targets)}] Quét {course['course_code']}...")
+        classes.extend(scrape_course_classes(course, semester["semester_id"]))
+        time.sleep(REQUEST_DELAY)
 
-    if not SYNC_SECRET:
-        raise RuntimeError(
-            "Thiếu GitHub Secret SYNC_SECRET."
-        )
+    print(f"Tổng số lớp thu thập được: {len(classes)}")
+    sync_class_batches(semester, classes)
 
-    payload = {
-        "baseline": BASELINE,
-        "semester_id": str(semester["semester_id"]),
-        "academic_year": semester["academic_year"],
-        "semester_name": semester["semester_name"],
-        "catalog": catalog,
-        "classes": classes,
-    }
-
-    print(
-        "\nĐang gửi dữ liệu lên Cloudflare Worker...",
-        flush=True
-    )
-
-    response = requests.post(
-        f"{WORKER_URL}/sync/classes",
-        json=payload,
-        headers={
-            "Content-Type": "application/json",
-            "X-Sync-Secret": SYNC_SECRET,
-        },
-        timeout=120,
-    )
-
-    print(
-        "HTTP status:",
-        response.status_code,
-        flush=True
-    )
-
-    try:
-        result = response.json()
-    except ValueError:
-        raise RuntimeError(
-            "Worker không trả về JSON: "
-            + response.text[:500]
-        )
-
-    print("\nKẾT QUẢ ĐỒNG BỘ:", flush=True)
-    print(result, flush=True)
-
-    response.raise_for_status()
-
-    if not isinstance(result, dict):
-        raise RuntimeError(
-            "Worker trả về dữ liệu không đúng định dạng."
-        )
-
-    if result.get("status") != "success":
-        raise RuntimeError(
-            "Worker báo lỗi: " + str(result)
-        )
-
-    return result
-
-
-# ============================================================
-# 7. HAM CHAY CHINH
-# ============================================================
 
 def main():
-    print("=" * 45, flush=True)
-    print("       DTU COMMUNITY MONITOR", flush=True)
-    print("=" * 45, flush=True)
+    if not WORKER_URL or not SYNC_SECRET:
+        raise RuntimeError("Cần cấu hình GitHub Secrets WORKER_URL và SYNC_SECRET.")
+    for semester in SEMESTERS:
+        run_semester(semester)
 
-    print(
-        "Chế độ khởi tạo dữ liệu:",
-        BASELINE,
-        flush=True
-    )
-
-    if not MONITORED_SEMESTERS:
-        raise RuntimeError(
-            "Chưa cấu hình học kỳ cần theo dõi."
-        )
-
-    total_classes = 0
-
-    for semester in MONITORED_SEMESTERS:
-        print(
-            f"\n===== {semester['academic_year']} – "
-            f"{semester['semester_name']} "
-            f"({semester['semester_id']}) =====",
-            flush=True
-        )
-
-        catalog, classes = scrape_semester(semester)
-
-        print(
-            f"\nTổng số lớp thu thập được: {len(classes)}",
-            flush=True
-        )
-
-        result = send_to_worker(
-            semester,
-            catalog,
-            classes
-        )
-
-        total_classes += len(classes)
-
-        print(
-            f"\nĐã đồng bộ xong học kỳ "
-            f"{semester['semester_id']}.",
-            flush=True
-        )
-
-    print("\n" + "=" * 45, flush=True)
-    print("HOÀN TẤT TẤT CẢ HỌC KỲ!", flush=True)
-    print(
-        f"Tổng số lớp đã gửi: {total_classes}",
-        flush=True
-    )
-    print("=" * 45, flush=True)
-
-
-# ============================================================
-# 8. KHOI DONG CHUONG TRINH
-# ============================================================
 
 if __name__ == "__main__":
     try:
         main()
-
-    except Exception as error:
-        print(
-            "\nLỖI:",
-            error,
-            flush=True
-        )
+    except Exception as exc:
+        print("\nLỖI:", exc)
         sys.exit(1)

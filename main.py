@@ -248,15 +248,27 @@ def get_course_classes(course, semester_id):
     soup = BeautifulSoup(response.text, "html.parser")
     rows = soup.select("tr.lop")
     classes, seen = [], set()
+    skipped_rows = 0
     for row in rows:
         item = parse_class_row(row, course["course_code"])
         if not item:
+            skipped_rows += 1
             continue
         if item["class_code"] in seen:
             raise ValueError(f"Mã lớp bị trùng trong {course['course_code']}: {item['class_code']}")
         seen.add(item["class_code"])
         classes.append(item)
-    print(f"  Lấy được {len(classes)} lớp.")
+
+    print(f"  HTTP: {response.status_code}; HTML: {len(response.text)} ký tự; tr.lop: {len(rows)}; lớp hợp lệ: {len(classes)}; dòng bị bỏ qua: {skipped_rows}.")
+    if not classes:
+        title = clean_cell(soup.title) if soup.title else "(không có title)"
+        page_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:700]
+        html_preview = re.sub(r"\s+", " ", response.text[:1200])
+        raise RuntimeError(
+            f"{course['course_code']}: DTU trả về 0 lớp hợp lệ; không xác nhận hoàn tất và không xóa yêu cầu tra cứu. "
+            f"URL={response.url!r}; title={title!r}; tr.lop={len(rows)}; "
+            f"text_preview={page_text!r}; html_preview={html_preview!r}"
+        )
     return classes
 
 
@@ -315,16 +327,34 @@ def run_semester(semester):
 
     all_classes = []
     completed_courses = []
+    failed_courses = []
     for index, course in enumerate(targets, start=1):
         print(f"[{index}/{len(targets)}]", end=" ")
-        classes = get_course_classes(course, semester_id)
-        all_classes.extend(classes)
-        completed_courses.append(course["course_code"])
+        try:
+            classes = get_course_classes(course, semester_id)
+            all_classes.extend(classes)
+            # A course is acknowledged only after at least one valid class row
+            # has been parsed. Zero-row/invalid pages stay queued for retry.
+            completed_courses.append(course["course_code"])
+        except Exception as exc:
+            failed_courses.append((course.get("course_code", "?"), str(exc)))
+            print(f"  LỖI – giữ học phần trong hàng đợi để thử lại: {exc}")
         time.sleep(REQUEST_DELAY)
 
     print("Tổng số lớp thu thập được:", len(all_classes))
     print("Số học phần đã quét thành công:", len(completed_courses))
-    send_classes(semester, all_classes, completed_courses)
+    print("Số học phần cần thử lại:", len(failed_courses))
+
+    # Never send an empty success payload: it could create a misleading sync run.
+    if completed_courses:
+        send_classes(semester, all_classes, completed_courses)
+    else:
+        print("Không có học phần nào thu được dữ liệu lớp hợp lệ; không gửi dữ liệu rỗng lên Worker.")
+
+    if failed_courses:
+        print("CÁC HỌC PHẦN CHƯA HOÀN TẤT:")
+        for code, reason in failed_courses:
+            print(f"- {code}: {reason}")
 
 
 def main():

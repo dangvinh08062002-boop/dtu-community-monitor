@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       refresh_catalog:
-        description: "Bật true để tải lại toàn bộ danh mục học phần DTU (chỉ cần bật trong lần đầu cập nhật)"
+        description: "Tải lại toàn bộ danh mục học phần DTU trong lượt chạy này"
         required: false
         type: boolean
         default: false
@@ -35,7 +35,7 @@ jobs:
       SEMESTER_NAME: "Học kỳ II"
       BASELINE: ${{ inputs.baseline || 'false' }}
       FORCE_CATALOG_REFRESH: ${{ inputs.refresh_catalog || 'false' }}
-      REQUEST_DELAY: "0.15"
+      REQUEST_DELAY: "0.12"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

@@ -47,20 +47,23 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --upgrade requests beautifulsoup4
 
-      - name: Check DTU DNS
+      
+      - name: Diagnose DTU DNS
         shell: bash
         run: |
-          for attempt in 1 2 3; do
-            echo "Kiểm tra DNS lần $attempt..."
-            if getent hosts courses.duytan.edu.vn; then
-              echo "DNS hoạt động."
-              exit 0
-            fi
-            sleep 15
-          done
+          echo "=== DNS mặc định ==="
+          getent ahosts courses.duytan.edu.vn || true
 
-          echo "Không phân giải được DNS DTU sau 3 lần."
-          exit 1
+          echo "=== DNS Cloudflare ==="
+          dig +time=5 +tries=1 @1.1.1.1 courses.duytan.edu.vn A || true
+
+          echo "=== DNS Google ==="
+          dig +time=5 +tries=1 @8.8.8.8 courses.duytan.edu.vn A || true
+
+          echo "=== HTTPS kiểm tra ==="
+          curl -I -L --connect-timeout 10 --max-time 20 \
+            https://courses.duytan.edu.vn/ || true
+
 
       - name: Run DTU monitor with retry
         shell: bash

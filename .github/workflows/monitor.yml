@@ -1,14 +1,17 @@
-
 name: DTU Community Monitor
 
 on:
   schedule:
     - cron: "*/5 * * * *"
-
   workflow_dispatch:
     inputs:
       baseline:
-        description: "Chỉ bật true khi muốn khởi tạo lại mốc dữ liệu"
+        description: "Chỉ bật true khi muốn khởi tạo lại mốc dữ liệu, không gửi thông báo thay đổi trong lượt chạy này"
+        required: false
+        type: boolean
+        default: false
+      refresh_catalog:
+        description: "Bật true để tải lại toàn bộ danh mục học phần DTU (chỉ cần bật trong lần đầu cập nhật)"
         required: false
         type: boolean
         default: false
@@ -23,8 +26,7 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
+    timeout-minutes: 10
     env:
       WORKER_URL: ${{ secrets.WORKER_URL }}
       SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
@@ -32,8 +34,8 @@ jobs:
       ACADEMIC_YEAR: "2026-2027"
       SEMESTER_NAME: "Học kỳ II"
       BASELINE: ${{ inputs.baseline || 'false' }}
-      REQUEST_DELAY: "0.25"
-
+      FORCE_CATALOG_REFRESH: ${{ inputs.refresh_catalog || 'false' }}
+      REQUEST_DELAY: "0.15"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,40 +49,5 @@ jobs:
       - name: Install dependencies
         run: python -m pip install --upgrade requests beautifulsoup4
 
-      
-      - name: Diagnose DTU DNS
-        shell: bash
-        run: |
-          echo "=== DNS mặc định ==="
-          getent ahosts courses.duytan.edu.vn || true
-
-          echo "=== DNS Cloudflare ==="
-          dig +time=5 +tries=1 @1.1.1.1 courses.duytan.edu.vn A || true
-
-          echo "=== DNS Google ==="
-          dig +time=5 +tries=1 @8.8.8.8 courses.duytan.edu.vn A || true
-
-          echo "=== HTTPS kiểm tra ==="
-          curl -I -L --connect-timeout 10 --max-time 20 \
-            https://courses.duytan.edu.vn/ || true
-
-
-      - name: Run DTU monitor with retry
-        shell: bash
-        run: |
-          for attempt in 1 2 3; do
-            echo "===== Lần chạy $attempt/3 ====="
-
-            if python main.py; then
-              echo "Đồng bộ hoàn tất."
-              exit 0
-            fi
-
-            if [ "$attempt" -lt 3 ]; then
-              echo "Lượt chạy thất bại. Chờ trước khi thử lại..."
-              sleep $((attempt * 20))
-            fi
-          done
-
-          echo "Đã thử 3 lần nhưng vẫn thất bại."
-          exit 1
+      - name: Run DTU monitor
+        run: python main.py

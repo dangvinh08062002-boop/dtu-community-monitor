@@ -1,3 +1,4 @@
+
 name: DTU Community Monitor
 
 on:
@@ -36,6 +37,7 @@ jobs:
       BASELINE: ${{ inputs.baseline || 'false' }}
       FORCE_CATALOG_REFRESH: ${{ inputs.refresh_catalog || 'false' }}
       REQUEST_DELAY: "0.12"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -48,6 +50,35 @@ jobs:
 
       - name: Install dependencies
         run: python -m pip install --upgrade requests beautifulsoup4
+
+      - name: Diagnose DTU DNS and connection
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import socket
+          import requests
+
+          host = "courses.duytan.edu.vn"
+
+          print("=== KIỂM TRA DNS ===")
+          try:
+              addresses = socket.getaddrinfo(host, 443)
+              ips = sorted({item[4][0] for item in addresses})
+              print("DNS OK:", ", ".join(ips))
+          except Exception as e:
+              print("DNS ERROR:", repr(e))
+
+          print("\n=== KIỂM TRA HTTPS ===")
+          try:
+              response = requests.get(
+                  "https://courses.duytan.edu.vn/",
+                  timeout=20
+              )
+              print("HTTP STATUS:", response.status_code)
+              print("FINAL URL:", response.url)
+          except Exception as e:
+              print("HTTPS ERROR:", repr(e))
+          PY
 
       - name: Run DTU monitor
         run: python main.py

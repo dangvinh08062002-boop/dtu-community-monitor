@@ -12,6 +12,7 @@ BASE_URL = "https://courses.duytan.edu.vn/Modules/academicprogram/CourseClassRes
 WORKER_URL = os.environ["WORKER_URL"].rstrip("/")
 SYNC_SECRET = os.environ["SYNC_SECRET"]
 LOOKUP_ID = os.environ["LOOKUP_ID"]
+LOOKUP_TYPE = os.environ.get("LOOKUP_TYPE", "seats").strip().lower()
 SEMESTER_ID = os.environ["SEMESTER_ID"]
 COURSE_CODE = os.environ["COURSE_CODE"]
 COURSE_ID = os.environ["COURSE_ID"]
@@ -70,15 +71,22 @@ def scrape():
 
     result = []
     seen = set()
+    teachers = set()
     teacher_filter = re.sub(r"\s+", " ", TEACHER_NAME).casefold()
     for row in rows:
         cells = row.find_all("td", recursive=False)
-        if len(cells) < 12:
+        minimum_cells = 10 if LOOKUP_TYPE == "teacher_list" else 12
+        if len(cells) < minimum_cells:
             continue
         class_code = clean_cell(cells[1])
         if not class_code or class_code in seen:
             continue
+        seen.add(class_code)
         teacher = clean_cell(cells[9])
+        if teacher:
+            teachers.add(re.sub(r"\s+", " ", teacher).strip())
+        if LOOKUP_TYPE == "teacher_list":
+            continue
         if teacher_filter and re.sub(r"\s+", " ", teacher).casefold() != teacher_filter:
             continue
         result.append({
@@ -89,12 +97,14 @@ def scrape():
             "room": clean_cell(cells[7]) or "Chưa có phòng",
             "location": clean_cell(cells[8]) or "Chưa rõ địa điểm",
         })
-        seen.add(class_code)
+    if LOOKUP_TYPE == "teacher_list":
+        return sorted(teachers, key=str.casefold)
     return result
 
 
 def callback(payload):
-    url = f"{WORKER_URL}/lookup/result"
+    route = "/teacher-list/result" if LOOKUP_TYPE == "teacher_list" else "/lookup/result"
+    url = f"{WORKER_URL}{route}"
     response = session.post(
         url,
         json={"lookup_id": LOOKUP_ID, **payload},
@@ -115,9 +125,13 @@ def callback(payload):
 def main():
     print(f"Tra cứu trực tiếp {COURSE_CODE}, semester={SEMESTER_ID}, courseid={COURSE_ID}, timespan={TIMESPAN}")
     try:
-        rows = scrape()
-        callback({"rows": rows, "fetched_at": datetime.now(timezone.utc).isoformat()})
-        print(f"Hoàn tất: {len(rows)} lớp phù hợp.")
+        result = scrape()
+        if LOOKUP_TYPE == "teacher_list":
+            callback({"teachers": result, "fetched_at": datetime.now(timezone.utc).isoformat()})
+            print(f"Hoàn tất: lấy được {len(result)} giảng viên.")
+        else:
+            callback({"rows": result, "fetched_at": datetime.now(timezone.utc).isoformat()})
+            print(f"Hoàn tất: {len(result)} lớp phù hợp.")
     except Exception as exc:
         message = str(exc)[:650]
         print(f"TRA CỨU THẤT BẠI: {message}")

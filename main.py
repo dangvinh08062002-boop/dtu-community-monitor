@@ -4,13 +4,16 @@ import sys
 import time
 from urllib.parse import urljoin, urlparse, parse_qs
 
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 import requests
 from bs4 import BeautifulSoup
 
 BASE_URL = "https://courses.duytan.edu.vn/"
 DISCIPLINE_URL = urljoin(BASE_URL, "Modules/academicprogram/ajax/LoadCourses.aspx")
 COURSE_SEARCH_URL = urljoin(BASE_URL, "Modules/academicprogram/CourseResultSearch.aspx")
-CLASS_LIST_URL = urljoin(BASE_URL, "Modules/academicprogram/CourseClassResult.aspx")
+CLASS_LIST_URL = urljoin(BASE_URL, "Sites/Home_ChuongTrinhDaoTao.aspx")
 
 SEMESTERS = [{
     "semester_id": os.environ.get("SEMESTER_ID", "96"),
@@ -22,12 +25,24 @@ WORKER_URL = os.environ.get("WORKER_URL", "").rstrip("/")
 SYNC_SECRET = os.environ.get("SYNC_SECRET", "")
 BASELINE = os.environ.get("BASELINE", "false").lower() == "true"
 REQUEST_DELAY = float(os.environ.get("REQUEST_DELAY", "0.12"))
+FORCE_CATALOG_REFRESH = os.environ.get("FORCE_CATALOG_REFRESH", "false").lower() == "true"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 session = requests.Session()
+dtu_retries = Retry(
+    total=5,
+    connect=5,
+    read=2,
+    status=3,
+    backoff_factor=1.5,
+    status_forcelist=(429, 500, 502, 503, 504),
+    allowed_methods=frozenset(["GET"]),
+    raise_on_status=False,
+)
+session.mount("https://", HTTPAdapter(max_retries=dtu_retries))
 session.headers.update(HEADERS)
 
 
@@ -73,6 +88,13 @@ def query_value(href, key):
     return values[0] if values else ""
 
 
+def numeric_query_value(href, key):
+    """Read numeric DTU IDs defensively, even if an HTML entity corrupts &timespan."""
+    raw = query_value(href, key).strip()
+    match = re.match(r"^(\d+)", raw)
+    return match.group(1) if match else ""
+
+
 def get_disciplines():
     html = get_html(DISCIPLINE_URL, {"t": str(int(time.time() * 1000))})
     soup = BeautifulSoup(html, "html.parser")
@@ -115,8 +137,8 @@ def scrape_full_catalog(semester_id):
             link = row.find("a", href=True)
             if not code or not link:
                 continue
-            course_id = query_value(link["href"], "courseid")
-            timespan = query_value(link["href"], "timespan") or str(semester_id)
+            course_id = numeric_query_value(link["href"], "courseid")
+            timespan = numeric_query_value(link["href"], "timespan") or str(semester_id)
             if not course_id:
                 raise RuntimeError(f"Không tìm thấy courseid cho học phần {code} ({discipline}).")
             item = {
@@ -141,8 +163,8 @@ def scrape_full_catalog(semester_id):
 
 def ensure_catalog(semester):
     status = worker_request("GET", "/sync/targets", params={"semester_id": semester["semester_id"]})
-    if status.get("catalog_refresh_required"):
-        print("Danh mục đã cũ hoặc chưa có; đang làm mới danh mục DTU...")
+    if status.get("catalog_refresh_required") or FORCE_CATALOG_REFRESH:
+        print("Đang làm mới danh mục DTU" + (" (được yêu cầu thủ công)..." if FORCE_CATALOG_REFRESH else " (đã cũ hoặc chưa có)..."))
         catalog = scrape_full_catalog(semester["semester_id"])
         result = worker_request("POST", "/sync/catalog", payload={
             "semester_id": semester["semester_id"],
@@ -176,7 +198,9 @@ def parse_class_row(row, course_code):
     cells = row.find_all("td", recursive=False)
     if len(cells) < 12:
         return None
-    class_code = clean_cell(cells[1])
+    # On home_listcoursedetail the first column is the class code/link;
+    # the second column is the registration code.
+    class_code = clean_cell(cells[0])
     if not class_code:
         return None
     class_id = extract_class_id(row)
@@ -202,14 +226,27 @@ def parse_class_row(row, course_code):
 
 def scrape_course_classes(course, semester_id):
     params = {
+        "p": "home_listcoursedetail",
         "courseid": str(course["course_id"]),
-        "semesterid": str(semester_id),
         "timespan": str(course["timespan"]),
-        "t": str(int(time.time() * 1000)),
+        "t": "s",
     }
     html = get_html(CLASS_LIST_URL, params=params)
     soup = BeautifulSoup(html, "html.parser")
     rows = soup.select("tr.lop")
+    if not rows:
+        for candidate in soup.select("tr"):
+            candidate_cells = candidate.find_all("td", recursive=False)
+            has_class_link = any("classid" in (a.get("href") or "").lower()
+                                 for a in candidate.find_all("a", href=True))
+            if len(candidate_cells) >= 12 and has_class_link:
+                rows.append(candidate)
+    if not rows:
+        title = clean_cell(soup.title) if soup.title else "không có tiêu đề"
+        raise RuntimeError(
+            f"Không tìm thấy dòng lớp của {course['course_code']} trên trang chi tiết DTU "
+            f"(tiêu đề: {title[:100]})."
+        )
     classes, seen = [], set()
     for row in rows:
         item = parse_class_row(row, course["course_code"])

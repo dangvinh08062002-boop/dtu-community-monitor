@@ -252,8 +252,23 @@ def sync_class_batches(semester, classes):
 def run_semester(semester):
     print(f"\n===== {semester['academic_year']} – {semester['semester_name']} ({semester['semester_id']}) =====")
     target_data = ensure_catalog(semester)
-    targets = target_data.get("targets", [])
-    print(f"Số học phần có người theo dõi: {len(targets)}")
+    # Defensively deduplicate course targets. Different subscription paths may
+    # return the same course more than once (including whitespace/case variants).
+    raw_targets = target_data.get("targets", [])
+    targets_by_code = {}
+    for course in raw_targets:
+        code = re.sub(r"\s+", "", str(course.get("course_code", ""))).upper()
+        if not code:
+            continue
+        if code not in targets_by_code:
+            targets_by_code[code] = course
+        else:
+            old = targets_by_code[code]
+            if (str(old.get("course_id")) != str(course.get("course_id")) or
+                    str(old.get("timespan")) != str(course.get("timespan"))):
+                raise RuntimeError(f"Học phần {code} bị trùng nhưng course_id/timespan không nhất quán; cần kiểm tra danh mục.")
+    targets = list(targets_by_code.values())
+    print(f"Số học phần có người theo dõi: {len(targets)} (đã loại {len(raw_targets) - len(targets)} mục trùng)")
     if not targets:
         print("Chưa có học phần nào được theo dõi; bỏ qua việc quét lớp.")
         return
@@ -266,7 +281,21 @@ def run_semester(semester):
         classes.extend(scrape_course_classes(course, semester["semester_id"]))
         time.sleep(REQUEST_DELAY)
 
-    print(f"Tổng số lớp thu thập được: {len(classes)}")
+    # A class may appear again if the same course target was returned by
+    # multiple subscription sources. Keep one record per class code per term.
+    unique_classes = {}
+    for item in classes:
+        key = re.sub(r"\s+", "", str(item.get("class_code", ""))).upper()
+        if not key:
+            raise RuntimeError("Có bản ghi lớp không có class_code; dừng đồng bộ.")
+        if key in unique_classes:
+            previous = unique_classes[key]
+            if previous != item:
+                raise RuntimeError(f"Mã lớp {item['class_code']} xuất hiện nhiều lần nhưng dữ liệu khác nhau; dừng để tránh ghi sai.")
+            continue
+        unique_classes[key] = item
+    classes = list(unique_classes.values())
+    print(f"Tổng số lớp thu thập được: {len(classes)} (đã loại lớp trùng nếu có)")
     sync_class_batches(semester, classes)
 
 

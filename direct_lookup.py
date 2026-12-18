@@ -109,7 +109,7 @@ def callback(payload):
         raise RuntimeError(f"Worker callback không trả JSON: {response.text[:300]}")
     if data.get("status") != "success":
         raise RuntimeError(f"Worker không xác nhận callback: {data}")
-    print("Đã gửi kết quả tra cứu về Discord qua Worker.")
+    print("Đã gửi kết quả tra cứu về Telegram qua Worker.")
 
 
 def main():
@@ -124,7 +124,7 @@ def main():
         try:
             callback({"error": message})
         except Exception as callback_error:
-            print(f"KHÔNG THỂ GỬI LỖI VỀ DISCORD: {callback_error}")
+            print(f"KHÔNG THỂ GỬI LỖI VỀ TELEGRAM: {callback_error}")
             raise
         raise
 

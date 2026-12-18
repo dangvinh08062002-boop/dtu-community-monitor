@@ -27,6 +27,14 @@ on:
         description: Optional teacher filter
         required: false
         type: string
+      lookup_type:
+        description: Lookup mode (seats or teacher_list)
+        required: false
+        default: seats
+        type: choice
+        options:
+          - seats
+          - teacher_list
 
 permissions:
   contents: read
@@ -56,6 +64,7 @@ jobs:
           WORKER_URL: ${{ secrets.WORKER_URL }}
           SYNC_SECRET: ${{ secrets.SYNC_SECRET }}
           LOOKUP_ID: ${{ inputs.lookup_id }}
+          LOOKUP_TYPE: ${{ inputs.lookup_type }}
           SEMESTER_ID: ${{ inputs.semester_id }}
           COURSE_CODE: ${{ inputs.course_code }}
           COURSE_ID: ${{ inputs.course_id }}

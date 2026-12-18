@@ -3,12 +3,13 @@ import re
 import sys
 import time
 from datetime import datetime, timezone
-from urllib.parse import urlencode
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 import requests
 from bs4 import BeautifulSoup
 
-BASE_URL = "https://courses.duytan.edu.vn/Modules/academicprogram/CourseClassResult.aspx"
+BASE_URL = "https://courses.duytan.edu.vn/Sites/Home_ChuongTrinhDaoTao.aspx"
 WORKER_URL = os.environ["WORKER_URL"].rstrip("/")
 SYNC_SECRET = os.environ["SYNC_SECRET"]
 LOOKUP_ID = os.environ["LOOKUP_ID"]
@@ -20,6 +21,19 @@ TIMESPAN = os.environ["TIMESPAN"]
 TEACHER_NAME = os.environ.get("TEACHER_NAME", "").strip()
 
 session = requests.Session()
+# DTU occasionally has short DNS/network interruptions from GitHub-hosted runners.
+# Retry GET only; callback POSTs are deliberately not retried to avoid duplicate handling.
+dtu_retries = Retry(
+    total=5,
+    connect=5,
+    read=2,
+    status=3,
+    backoff_factor=1.5,
+    status_forcelist=(429, 500, 502, 503, 504),
+    allowed_methods=frozenset(["GET"]),
+    raise_on_status=False,
+)
+session.mount("https://", HTTPAdapter(max_retries=dtu_retries))
 session.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
@@ -49,13 +63,26 @@ def parse_seats(raw, class_code):
 
 
 def scrape():
+    # DTU course IDs and timespan values are numeric. Reject corrupted D1/workflow
+    # values instead of silently sending a malformed query string to DTU.
+    if not re.fullmatch(r"\d+", str(COURSE_ID).strip()):
+        raise RuntimeError(f"course_id không hợp lệ trong danh mục: {COURSE_ID!r}; cần đồng bộ lại course_catalog.")
+    if not re.fullmatch(r"\d+", str(SEMESTER_ID).strip()):
+        raise RuntimeError(f"semester_id không hợp lệ: {SEMESTER_ID!r}.")
+    if not re.fullmatch(r"\d+", str(TIMESPAN).strip()):
+        raise RuntimeError(f"timespan không hợp lệ trong danh mục: {TIMESPAN!r}; cần đồng bộ lại course_catalog.")
+    # Use the same course-detail route opened by the user's browser:
+    # /Sites/Home_ChuongTrinhDaoTao.aspx?p=home_listcoursedetail&courseid=...&timespan=...&t=s
     params = {
-        "courseid": COURSE_ID,
-        "semesterid": SEMESTER_ID,
-        "timespan": TIMESPAN,
-        "t": str(int(time.time() * 1000)),
+        "p": "home_listcoursedetail",
+        "courseid": str(COURSE_ID).strip(),
+        "timespan": str(TIMESPAN).strip(),
+        "t": "s",
     }
-    response = session.get(BASE_URL, params=params, timeout=(12, 35))
+    from requests import Request
+    prepared_url = session.prepare_request(Request("GET", BASE_URL, params=params)).url
+    print(f"DTU request URL: {prepared_url}")
+    response = session.get(BASE_URL, params=params, timeout=(15, 45))
     if not response.ok:
         raise RuntimeError(f"DTU trả về HTTP {response.status_code} khi truy vấn từ GitHub Actions.")
 
@@ -64,10 +91,26 @@ def scrape():
         raise RuntimeError("DTU không trả về trang danh sách lớp hợp lệ (có thể đang chặn hoặc yêu cầu xác thực).")
 
     soup = BeautifulSoup(html, "html.parser")
+    # DTU's course-detail page may use a different row class from the old
+    # CourseClassResult.aspx endpoint. Prefer tr.lop, then identify data rows
+    # by a classid link and a 10+ column layout.
     rows = soup.select("tr.lop")
-    if not rows and not soup.select_one("table"):
+    if not rows:
+        rows = []
+        for candidate in soup.select("tr"):
+            candidate_cells = candidate.find_all("td", recursive=False)
+            has_class_link = any("classid" in (a.get("href") or "").lower()
+                                 for a in candidate.find_all("a", href=True))
+            if len(candidate_cells) >= 10 and has_class_link:
+                rows.append(candidate)
+    if not rows:
         title = clean_cell(soup.title) if soup.title else "không có tiêu đề"
-        raise RuntimeError(f"Không nhận diện được bảng lớp DTU (tiêu đề trang: {title[:100]}).")
+        table_count = len(soup.select("table"))
+        raise RuntimeError(
+            f"Không tìm thấy dòng lớp trên trang chi tiết DTU "
+            f"(tiêu đề: {title[:100]}, số bảng: {table_count}). "
+            "Trang có thể đã đổi cấu trúc hoặc không trả dữ liệu lớp."
+        )
 
     result = []
     seen = set()
@@ -78,7 +121,9 @@ def scrape():
         minimum_cells = 10 if LOOKUP_TYPE == "teacher_list" else 12
         if len(cells) < minimum_cells:
             continue
-        class_code = clean_cell(cells[1])
+        # Course-detail table order: class code, registration code, type,
+        # remaining seats, deadline, weeks, schedule, room, location, teacher.
+        class_code = clean_cell(cells[0])
         if not class_code or class_code in seen:
             continue
         seen.add(class_code)
@@ -98,6 +143,12 @@ def scrape():
             "location": clean_cell(cells[8]) or "Chưa rõ địa điểm",
         })
     if LOOKUP_TYPE == "teacher_list":
+        if not teachers:
+            raise RuntimeError(
+                f"DTU có trả trang nhưng không trích xuất được giảng viên: "
+                f"{len(rows)} dòng lớp, {len(seen)} mã lớp hợp lệ. "
+                "Cần kiểm tra cấu trúc tr.lop và cột giảng viên (td thứ 10)."
+            )
         return sorted(teachers, key=str.casefold)
     return result
 
